@@ -41,7 +41,8 @@ actually ask, with a clear right answer in one section.
 - **FastAPI service**: `/search` (retrieval only, needs no LLM), `/ask`, `/documents` (upload
   and re-index), `/health`.
 - **Evaluation**: 49 hand-written questions with gold document and section, and two harnesses:
-  retrieval metrics (offline) and answer quality with an LLM judge.
+  retrieval metrics (offline) and end-to-end answer quality with an LLM judge (98% accurate,
+  all unanswerable questions refused).
 - 34 tests (fake LLM and fake embedder, no network), Docker, GitHub Actions CI that also reruns
   the retrieval evaluation.
 
@@ -106,20 +107,42 @@ evaluation on every push and prints the table in the run summary.
 
 ### Answers
 
-`python -m eval.answers` runs every question end to end and reports:
+End to end on all 49 questions: dense retrieval, top 5 passages, `gemini-3.5-flash-lite` answering,
+and the same model as judge. Run in CI with the
+[Answer evaluation](.github/workflows/answer-eval.yml) workflow.
 
-- **accuracy**: an LLM judge compares the answer with the reference answer
-- **groundedness**: the judge checks every claim against the passages the answer cites
-- **cited the gold section**: at least one citation points at the right section
-- **refusals**: unanswerable questions should be refused, answerable ones should not
-- p50/p95 latency and tokens per question
+| Model | Accuracy | Grounded | Cited the gold section | Unanswerable refused | Wrongly refused | p50 / p95 latency | Tokens / question |
+|---|---|---|---|---|---|---|---|
+| gemini-3.5-flash-lite | 98% (42/43) | 100% | 98% (42/43) | 100% (6/6) | 0% | 881 / 2380 ms | 441 |
+
+- **accuracy**: the judge compares the answer with the reference answer (key numbers, limits, conditions)
+- **grounded**: every claim is supported by the passages given to the model
+- **cited the gold section**: at least one `[n]` citation points at the right section
+- **refusals**: the 6 unanswerable questions should get "I don't know based on the provided
+  documents"; answerable ones should not
+
+**The two misses, both worth knowing about:**
+
+- *q13, "Can unused vacation days be moved to next year?"* The model found and cited the right
+  section and said 5 days carry over, but dropped the condition that they must be used by
+  31 March. Marked wrong, correctly: in a policy answer, a dropped condition is the error that
+  costs people.
+- *q16, "How much time off do I get when a parent dies?"* The answer was right but had no
+  citation at all. The judge still called it "grounded", which shows a limit of LLM judges:
+  the citation check in code caught what the judge let through.
+
+**Caveats.** 49 questions is a small sample (one question is about 2 points). The answering model
+also grades itself; a stronger judge (`JUDGE_MODEL`) is the fairer setup. Latency was measured from
+a GitHub runner on the free tier.
+
+Reproduce with any OpenAI-compatible model:
 
 ```bash
 LLM_API_KEY=... LLM_MODEL=gpt-4o-mini python -m eval.answers --retriever dense
 ```
 
-Answer-quality numbers depend on the model and API key you run it with, so they're not
-published here; the retrieval numbers above don't depend on either.
+Progress is saved after every question, so a run stopped by rate limits continues where it left
+off when started again.
 
 ## Run it
 

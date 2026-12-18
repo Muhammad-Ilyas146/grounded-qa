@@ -13,6 +13,7 @@ plus latency (p50 / p95) and token usage.
 import argparse
 import json
 import statistics
+import time
 from pathlib import Path
 
 from eval.retrieval import load_questions
@@ -63,10 +64,18 @@ def judge(client, model: str, question: str, reference: str, hits, answer: str) 
 
 
 def run(
-    answerer: Answerer, retriever: Retriever, questions: list[dict], judge_model: str, k: int = 5
+    answerer: Answerer,
+    retriever: Retriever,
+    questions: list[dict],
+    judge_model: str,
+    k: int = 5,
+    delay: float = 0.0,
 ) -> dict:
     rows = []
-    for q in questions:
+    for i, q in enumerate(questions, 1):
+        if i > 1 and delay:
+            time.sleep(delay)  # stay under free-tier rate limits
+        print(f"[{i}/{len(questions)}] {q['id']}", flush=True)
         hits = retriever.search(q["question"], k)
         ans = answerer.answer(q["question"], hits)
         row = {
@@ -87,6 +96,8 @@ def run(
             if ans.refused:
                 row.update(correct=False, grounded=True, reason="refused an answerable question")
             else:
+                if delay:
+                    time.sleep(delay)
                 row.update(
                     judge(
                         answerer.client, judge_model, q["question"], q["reference"], hits, ans.text
@@ -115,6 +126,9 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--retriever", default=None, choices=["bm25", "dense", "hybrid"])
     parser.add_argument("--out", default="eval/results/answers.json")
+    parser.add_argument(
+        "--delay", type=float, default=0.0, help="seconds between API calls (rate limits)"
+    )
     args = parser.parse_args()
 
     s = get_settings()
@@ -124,9 +138,10 @@ def main() -> None:
     chunks = chunk_documents(load_documents(s.docs_dir), s.chunk_words, s.chunk_overlap)
     embedder = build_embedder(s) if mode != "bm25" else None
     retriever = Retriever(chunks, mode, embedder, s.contextual_headers, s.cache_dir)
-    answerer = Answerer(s.llm_model, base_url=s.llm_base_url, api_key=s.llm_api_key)
-
-    result = run(answerer, retriever, load_questions(), s.judge_model or s.llm_model, s.top_k)
+    answerer = Answerer(s.llm_model, base_url=s.llm_base_url, api_key=s.llm_api_key, max_retries=8)
+    result = run(
+        answerer, retriever, load_questions(), s.judge_model or s.llm_model, s.top_k, args.delay
+    )
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     Path(args.out).write_text(json.dumps(result, indent=2))
     print(

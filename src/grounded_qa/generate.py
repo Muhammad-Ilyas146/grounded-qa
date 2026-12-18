@@ -70,12 +70,19 @@ class Answer:
 
 class Answerer:
     def __init__(
-        self, model: str, client=None, base_url: str | None = None, api_key: str | None = None
+        self,
+        model: str,
+        client=None,
+        base_url: str | None = None,
+        api_key: str | None = None,
+        max_retries: int = 2,
     ):
         if client is None:
             from openai import OpenAI
 
-            client = OpenAI(base_url=base_url, api_key=api_key or "not-needed")
+            client = OpenAI(
+                base_url=base_url, api_key=api_key or "not-needed", max_retries=max_retries
+            )
         self.client, self.model = client, model
 
     def answer(self, question: str, hits: list[Hit]) -> Answer:

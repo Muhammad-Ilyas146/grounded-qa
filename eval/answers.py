@@ -16,6 +16,8 @@ import statistics
 import time
 from pathlib import Path
 
+from openai import RateLimitError
+
 from eval.retrieval import load_questions
 from grounded_qa.config import get_settings
 from grounded_qa.generate import Answerer, format_passages
@@ -63,48 +65,38 @@ def judge(client, model: str, question: str, reference: str, hits, answer: str) 
         return {"correct": False, "grounded": False, "reason": "judge returned invalid JSON"}
 
 
-def run(
-    answerer: Answerer,
-    retriever: Retriever,
-    questions: list[dict],
-    judge_model: str,
-    k: int = 5,
-    delay: float = 0.0,
+def evaluate_one(
+    answerer: Answerer, retriever: Retriever, q: dict, judge_model: str, k: int, delay: float
 ) -> dict:
-    rows = []
-    for i, q in enumerate(questions, 1):
-        if i > 1 and delay:
-            time.sleep(delay)  # stay under free-tier rate limits
-        print(f"[{i}/{len(questions)}] {q['id']}", flush=True)
-        hits = retriever.search(q["question"], k)
-        ans = answerer.answer(q["question"], hits)
-        row = {
-            "id": q["id"],
-            "type": q["type"],
-            "answer": ans.text,
-            "refused": ans.refused,
-            "latency_ms": ans.latency_ms,
-            "usage": ans.usage,
-        }
-        if q["type"] == "unanswerable":
-            row["ok"] = ans.refused
-        else:
-            cited = [hits[n - 1].chunk for n in ans.citations]
-            row["cited_gold"] = any(
-                c.doc_id == q["gold_doc"] and c.section == q["gold_section"] for c in cited
-            )
-            if ans.refused:
-                row.update(correct=False, grounded=True, reason="refused an answerable question")
-            else:
-                if delay:
-                    time.sleep(delay)
-                row.update(
-                    judge(
-                        answerer.client, judge_model, q["question"], q["reference"], hits, ans.text
-                    )
-                )
-        rows.append(row)
+    hits = retriever.search(q["question"], k)
+    ans = answerer.answer(q["question"], hits)
+    row = {
+        "id": q["id"],
+        "type": q["type"],
+        "answer": ans.text,
+        "refused": ans.refused,
+        "latency_ms": ans.latency_ms,
+        "usage": ans.usage,
+    }
+    if q["type"] == "unanswerable":
+        row["ok"] = ans.refused
+        return row
+    cited = [hits[n - 1].chunk for n in ans.citations]
+    row["cited_gold"] = any(
+        c.doc_id == q["gold_doc"] and c.section == q["gold_section"] for c in cited
+    )
+    if ans.refused:
+        row.update(correct=False, grounded=True, reason="refused an answerable question")
+    else:
+        if delay:
+            time.sleep(delay)
+        row.update(
+            judge(answerer.client, judge_model, q["question"], q["reference"], hits, ans.text)
+        )
+    return row
 
+
+def summarize(rows: list[dict]) -> dict:
     answerable = [r for r in rows if r["type"] != "unanswerable"]
     unanswerable = [r for r in rows if r["type"] == "unanswerable"]
     latencies = sorted(r["latency_ms"] for r in rows)
@@ -118,14 +110,56 @@ def run(
         "latency_p50_ms": statistics.median(latencies),
         "latency_p95_ms": latencies[int(0.95 * (len(latencies) - 1))],
         "avg_tokens_per_question": statistics.mean(tokens),
-        "rows": rows,
     }
+
+
+def run(
+    answerer: Answerer,
+    retriever: Retriever,
+    questions: list[dict],
+    judge_model: str,
+    k: int = 5,
+    delay: float = 0.0,
+    checkpoint: Path | None = None,
+) -> dict | None:
+    """Evaluate every question. Progress is saved to `checkpoint` after each question, so a run
+    stopped by rate limits resumes where it left off. Returns None if it had to stop early."""
+    done: dict[str, dict] = {}
+    if checkpoint and checkpoint.exists():
+        done = {r["id"]: r for r in json.loads(checkpoint.read_text())}
+        print(f"Resuming: {len(done)}/{len(questions)} questions already evaluated", flush=True)
+
+    calls = 0
+    for i, q in enumerate(questions, 1):
+        if q["id"] in done:
+            continue
+        if calls and delay:
+            time.sleep(delay)  # stay under free-tier rate limits
+        print(f"[{i}/{len(questions)}] {q['id']}", flush=True)
+        try:
+            done[q["id"]] = evaluate_one(answerer, retriever, q, judge_model, k, delay)
+        except RateLimitError:
+            print(
+                f"Rate limit reached after {len(done)}/{len(questions)} questions. "
+                "Progress saved; run again to continue.",
+                flush=True,
+            )
+            return None
+        finally:
+            if checkpoint:
+                checkpoint.parent.mkdir(parents=True, exist_ok=True)
+                checkpoint.write_text(json.dumps(list(done.values()), indent=2))
+        calls += 1
+
+    rows = [done[q["id"]] for q in questions]
+    return {**summarize(rows), "rows": rows}
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--retriever", default=None, choices=["bm25", "dense", "hybrid"])
     parser.add_argument("--out", default="eval/results/answers.json")
+    parser.add_argument("--checkpoint", default=".cache/answers-progress.json")
     parser.add_argument(
         "--delay", type=float, default=0.0, help="seconds between API calls (rate limits)"
     )
@@ -138,10 +172,18 @@ def main() -> None:
     chunks = chunk_documents(load_documents(s.docs_dir), s.chunk_words, s.chunk_overlap)
     embedder = build_embedder(s) if mode != "bm25" else None
     retriever = Retriever(chunks, mode, embedder, s.contextual_headers, s.cache_dir)
-    answerer = Answerer(s.llm_model, base_url=s.llm_base_url, api_key=s.llm_api_key, max_retries=8)
+    answerer = Answerer(s.llm_model, base_url=s.llm_base_url, api_key=s.llm_api_key, max_retries=5)
     result = run(
-        answerer, retriever, load_questions(), s.judge_model or s.llm_model, s.top_k, args.delay
+        answerer,
+        retriever,
+        load_questions(),
+        s.judge_model or s.llm_model,
+        s.top_k,
+        args.delay,
+        Path(args.checkpoint),
     )
+    if result is None:
+        raise SystemExit(2)
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     Path(args.out).write_text(json.dumps(result, indent=2))
     print(

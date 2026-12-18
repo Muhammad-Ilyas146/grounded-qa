@@ -22,6 +22,9 @@ jobs:
   answers:
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash -eo pipefail {0}
     env:
       LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
       LLM_BASE_URL: ${{ inputs.base_url }}
@@ -46,13 +49,25 @@ jobs:
           from openai import OpenAI
           client = OpenAI(base_url=os.environ["LLM_BASE_URL"], api_key=os.environ["LLM_API_KEY"])
           names = sorted(m.id for m in client.models.list())
+          print("Available models:", *[n for n in names if "flash" in n or "pro" in n], sep="\n  ")
           wanted = os.environ["LLM_MODEL"]
           if not any(n.endswith(wanted) for n in names):
-              print("Available models:", *[n for n in names if "flash" in n or "pro" in n], sep="\n  ")
               raise SystemExit(f"Model {wanted!r} not found")
           print("Using", wanted)
           PY
+      # Progress is cached between runs: if the free-tier quota runs out, the run stops with
+      # progress saved, and the next run (e.g. after the daily reset) continues from there.
+      - uses: actions/cache/restore@v4
+        with:
+          path: .cache/answers-progress.json
+          key: answers-${{ inputs.model }}-${{ inputs.retriever }}-${{ github.run_id }}
+          restore-keys: answers-${{ inputs.model }}-${{ inputs.retriever }}-
       - run: python -m eval.answers --retriever ${{ inputs.retriever }} --delay ${{ inputs.delay }} | tee answers.txt
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: .cache/answers-progress.json
+          key: answers-${{ inputs.model }}-${{ inputs.retriever }}-${{ github.run_id }}
       - name: Summary
         if: always()
         run: grep -E '^\|' answers.txt >> "$GITHUB_STEP_SUMMARY" || true

@@ -68,6 +68,24 @@ jobs:
         with:
           path: .cache/answers-progress.json
           key: answers-${{ inputs.model }}-${{ inputs.retriever }}-${{ github.run_id }}
+      - name: Misses
+        if: always()
+        run: |
+          python - <<'PY'
+          import json, pathlib
+          p = pathlib.Path("eval/results/answers.json")
+          if not p.exists():
+              raise SystemExit(0)
+          r = json.loads(p.read_text())
+          print(f"avg tokens/question: {r['avg_tokens_per_question']:.0f}, "
+                f"p95 latency: {r['latency_p95_ms']:.0f} ms")
+          for row in r["rows"]:
+              bad = (row["type"] == "unanswerable" and not row["ok"]) or (
+                  row["type"] != "unanswerable"
+                  and not (row["correct"] and row["grounded"] and row["cited_gold"]))
+              if bad:
+                  print(json.dumps(row, indent=2))
+          PY
       - name: Summary
         if: always()
         run: grep -E '^\|' answers.txt >> "$GITHUB_STEP_SUMMARY" || true

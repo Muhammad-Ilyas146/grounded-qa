@@ -76,14 +76,26 @@ evaluation on every push and prints the table in the run summary.
 | BM25, fixed 40-word windows | 63 | 79% | 84% | 86% | 0.83 | 100% | 73% | 118 |
 | BM25, section chunks | 63 | 74% | 86% | 86% | 0.80 | 100% | 77% | 96 |
 | BM25, section chunks + contextual headers | 63 | 81% | 86% | 86% | 0.84 | 100% | 77% | 96 |
+| **Dense (bge-small), section chunks + headers** | 63 | **86%** | **98%** | **100%** | **0.92** | 100% | **96%** | 101 |
+| Hybrid BM25 + dense (RRF) | 63 | 81% | 91% | 91% | 0.86 | 100% | 85% | 97 |
 
-**What the BM25 rows show**
+**What the table shows**
+
+- **Dense retrieval wins on this set.** It finds the right section in the top 3 for 42 of 43
+  questions and in the top 5 for all of them, and closes the paraphrase gap (96% vs 77% for
+  BM25) without losing any lexical questions.
+- **Hybrid search did not help here, it hurt.** It is the usual default advice, but with
+  equal-weight RRF, BM25's wrong guesses on paraphrased questions pull the right dense result
+  down the fused list (Hit@3 91% vs 98% for dense alone). Hybrid earns its place when questions
+  contain exact identifiers (part numbers, error codes, names) that embeddings blur; this question
+  set has few of those. The takeaway is to measure on your own questions rather than assume.
+
+**Within the BM25 rows**
 
 - **Keyword search is perfect on lexical questions and weak on paraphrases.** Every lexical
   question is found in the top 3; about a quarter of paraphrased ones are not. The misses are
   exactly the vocabulary-gap cases: "my parcel arrived broken" vs *Required Evidence*, "my
-  uninsured 20 kg box is destroyed" vs *Liability Limits*. That gap is what dense retrieval is
-  for.
+  uninsured 20 kg box is destroyed" vs *Liability Limits*. Dense retrieval closes that gap.
 - **Big chunks look better but aren't a fair win.** 120-word windows score the highest Hit@3,
   but each one spans about three sections, so a "hit" is easier and the model gets 3x more text
   to read (311 words vs 96). At equal chunk size (40-word windows vs section chunks, both 63
@@ -103,7 +115,7 @@ evaluation on every push and prints the table in the run summary.
 - p50/p95 latency and tokens per question
 
 ```bash
-LLM_API_KEY=... LLM_MODEL=gpt-4o-mini python -m eval.answers --retriever hybrid
+LLM_API_KEY=... LLM_MODEL=gpt-4o-mini python -m eval.answers --retriever dense
 ```
 
 Answer-quality numbers depend on the model and API key you run it with, so they're not
@@ -132,7 +144,7 @@ upload them with `POST /documents`.
 
 | Setting | Default | |
 |---|---|---|
-| `RETRIEVER` | `bm25` | `bm25`, `dense` or `hybrid` |
+| `RETRIEVER` | `bm25` | `bm25` (no model download), `dense` (best on the evaluation) or `hybrid` |
 | `TOP_K` | `5` | passages given to the LLM |
 | `EMBEDDINGS` | `fastembed` | `fastembed` (local) or `openai` (any compatible endpoint) |
 | `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL` | OpenAI, `gpt-4o-mini` | see `.env.example` for Gemini, Groq, Ollama |
@@ -162,5 +174,7 @@ tests/           34 tests, no network needed
   how the design choices compare on it; they are not a benchmark for other document sets.
 - BM25 and the vector index are rebuilt in memory on startup and on every upload. That's fine for
   thousands of chunks; beyond that the index belongs in a vector database.
+- Hybrid fusion uses equal weights. A weighted RRF, or a cross-encoder reranker over the
+  merged candidates, is the obvious next experiment given the result above.
 - One retrieval pass per question. Questions that need facts from two separate sections are the
   next thing to add, with query decomposition.

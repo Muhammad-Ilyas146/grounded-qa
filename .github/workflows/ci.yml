@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -e ".[dev]"
+      - run: ruff check . && ruff format --check .
+      - run: pytest --cov=grounded_qa --cov-report=term-missing
+
+  retrieval-eval:
+    # Runs the full retrieval evaluation, including dense and hybrid search with a local
+    # embedding model. No API key needed.
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/fastembed
+          key: fastembed-bge-small-en-v1.5
+      - run: pip install -e ".[local-embeddings]"
+      - run: python -m eval.retrieval --dense | tee -a "$GITHUB_STEP_SUMMARY"
+        env:
+          FASTEMBED_CACHE_PATH: /home/runner/.cache/fastembed
+          PYTHONPATH: .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: retrieval-results
+          path: eval/results/retrieval.json
+
+  docker:
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t grounded-qa .
+      - name: Smoke test (BM25, no model download)
+        run: |
+          docker run -d --name qa -p 8000:8000 -e RETRIEVER=bm25 grounded-qa
+          for i in $(seq 1 30); do curl -sf localhost:8000/health && break; sleep 1; done
+          curl -sf "localhost:8000/search?q=mileage%20rate&k=1" | tee /dev/stderr | grep -q Mileage

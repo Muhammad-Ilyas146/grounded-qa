@@ -1,0 +1,63 @@
+name: Answer evaluation
+
+# Runs every evaluation question end to end through an LLM and an LLM judge.
+# Manual only: it needs the LLM_API_KEY repository secret and spends API quota.
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: "Model"
+        default: "gemini-3.8-flash"
+      base_url:
+        description: "OpenAI-compatible base URL"
+        default: "https://generativelanguage.googleapis.com/v1beta/openai/"
+      retriever:
+        description: "bm25, dense or hybrid"
+        default: "dense"
+      delay:
+        description: "Seconds between API calls"
+        default: "4"
+
+jobs:
+  answers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+      LLM_BASE_URL: ${{ inputs.base_url }}
+      LLM_MODEL: ${{ inputs.model }}
+      FASTEMBED_CACHE_PATH: /home/runner/.cache/fastembed
+      PYTHONPATH: .
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - uses: actions/cache@v4
+        with:
+          path: /home/runner/.cache/fastembed
+          key: fastembed-bge-small-en-v1.5
+      - run: pip install -e ".[local-embeddings]"
+      - name: Check the model is available
+        run: |
+          python - <<'PY'
+          import os
+          from openai import OpenAI
+          client = OpenAI(base_url=os.environ["LLM_BASE_URL"], api_key=os.environ["LLM_API_KEY"])
+          names = sorted(m.id for m in client.models.list())
+          wanted = os.environ["LLM_MODEL"]
+          if not any(n.endswith(wanted) for n in names):
+              print("Available models:", *[n for n in names if "flash" in n or "pro" in n], sep="\n  ")
+              raise SystemExit(f"Model {wanted!r} not found")
+          print("Using", wanted)
+          PY
+      - run: python -m eval.answers --retriever ${{ inputs.retriever }} --delay ${{ inputs.delay }} | tee answers.txt
+      - name: Summary
+        if: always()
+        run: grep -E '^\|' answers.txt >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: answer-results
+          path: eval/results/answers.json
